@@ -1,0 +1,6 @@
+.DS_Store
+firestore-debug.log
+firebase/.firebase/
+firebase/firestore-debug.log
+node_modules/
+firebase/public/firebase-config.js

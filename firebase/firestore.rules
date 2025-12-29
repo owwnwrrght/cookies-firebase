@@ -1,0 +1,275 @@
+rules_version = '2';
+// Cookies Admin app Firestore rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAdmin() {
+      return isSignedIn() &&
+        request.auth.token.get("admin", false) == true &&
+        request.auth.token.get("email_verified", false) == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function resetMillisUtc() {
+      let nowMillis = request.time.toMillis();
+      let dayStartMillis = nowMillis - (nowMillis % 86400000);
+      let resetMillis = dayStartMillis + (2 * 60 * 60 * 1000);
+      return nowMillis >= resetMillis
+        ? resetMillis
+        : resetMillis - 86400000;
+    }
+
+    function canRedeemCookie(userId) {
+      let lastRedeemedAt = resource.data.get("lastRedeemedAt", null);
+      return !(lastRedeemedAt is timestamp) ||
+        lastRedeemedAt.toMillis() < resetMillisUtc();
+    }
+
+    function isCookieRedemptionUpdate(userId) {
+      let previousRedeemedAt = resource.data.get("lastRedeemedAt", null);
+      let newRedeemedAt = request.resource.data.get("lastRedeemedAt", null);
+      return request.resource.data.keys().hasOnly([
+          "type",
+          "packId",
+          "assignedAt",
+          "lastRedeemedBy",
+          "lastRedeemedAt"
+        ]) &&
+        request.resource.data.type == resource.data.type &&
+        request.resource.data.packId == resource.data.packId &&
+        request.resource.data.assignedAt == resource.data.assignedAt &&
+        request.resource.data.lastRedeemedBy == request.auth.uid &&
+        newRedeemedAt is timestamp &&
+        newRedeemedAt == request.time &&
+        (!(previousRedeemedAt is timestamp) ||
+          newRedeemedAt > previousRedeemedAt) &&
+        canRedeemCookie(userId);
+    }
+
+    function isValidTimezoneOffset(offset) {
+      return offset is int && offset >= -720 && offset <= 840;
+    }
+
+    function isValidCookieValues(values) {
+      return values is map &&
+        values.keys().hasOnly(["cookie"]) &&
+        values.cookie is int &&
+        values.cookie >= 15 &&
+        values.cookie <= 120;
+    }
+
+    function isCookieValuesUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(["cookieValues"]) &&
+        isValidCookieValues(request.resource.data.cookieValues);
+    }
+
+    function isOnboardingUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let previouslyComplete = resource.data.get("onboardingComplete", false);
+      let isComplete = request.resource.data.onboardingComplete;
+      return changed.hasOnly(["onboardingComplete", "onboardedAt"]) &&
+        isComplete is bool &&
+        (previouslyComplete == false || isComplete == true) &&
+        (
+          isComplete == true
+            ? request.resource.data.onboardedAt is timestamp &&
+              request.resource.data.onboardedAt == request.time
+            : !changed.hasAny(["onboardedAt"])
+        );
+    }
+
+    function isEmergencyUnlockUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let lastUnlock = resource.data.get("lastEmergencyUnlockAt", null);
+      return changed.hasOnly(["lastEmergencyUnlockAt"]) &&
+        request.resource.data.lastEmergencyUnlockAt is timestamp &&
+        request.resource.data.lastEmergencyUnlockAt == request.time &&
+        (
+          !(lastUnlock is timestamp) ||
+          request.time.toMillis() - lastUnlock.toMillis() >= 7 * 24 * 60 * 60 * 1000
+        );
+    }
+
+    function isTimezoneUpdate() {
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let currentOffset = resource.data.get("timezoneOffsetMinutes", null);
+      let lastUpdatedAt = resource.data.get("timezoneUpdatedAt", null);
+      let offsetChanged = !(currentOffset is int) ||
+        request.resource.data.timezoneOffsetMinutes != currentOffset;
+      return changed.hasOnly(["timezoneOffsetMinutes", "timezoneUpdatedAt"]) &&
+        isValidTimezoneOffset(request.resource.data.timezoneOffsetMinutes) &&
+        request.resource.data.timezoneUpdatedAt is timestamp &&
+        request.resource.data.timezoneUpdatedAt == request.time &&
+        (
+          !offsetChanged ||
+          !(lastUpdatedAt is timestamp) ||
+          request.time.toMillis() - lastUpdatedAt.toMillis() >= 60 * 60 * 1000
+        );
+    }
+
+    function isAllowedUserUpdate() {
+      return isCookieValuesUpdate() ||
+        isOnboardingUpdate() ||
+        isEmergencyUnlockUpdate() ||
+        isTimezoneUpdate();
+    }
+
+    function isValidOnboardingCreate() {
+      let keys = request.resource.data.keys();
+      let isComplete = request.resource.data.onboardingComplete;
+      let hasOnboardingAny = keys.hasAny(["onboardingComplete", "onboardedAt"]);
+      let hasComplete = keys.hasAny(["onboardingComplete"]);
+      let hasOnboardedAt = keys.hasAny(["onboardedAt"]);
+      let validComplete = isComplete is bool &&
+        (
+          isComplete == true
+            ? hasOnboardedAt &&
+              request.resource.data.onboardedAt is timestamp &&
+              request.resource.data.onboardedAt == request.time
+            : !hasOnboardedAt
+        );
+      return !hasOnboardingAny || (hasComplete && validComplete);
+    }
+
+    function isValidCookieValuesCreate() {
+      return !request.resource.data.keys().hasAny(["cookieValues"]) ||
+        isValidCookieValues(request.resource.data.cookieValues);
+    }
+
+    function isValidTimezoneCreate() {
+      let keys = request.resource.data.keys();
+      let hasTimezoneAny = keys.hasAny(["timezoneOffsetMinutes", "timezoneUpdatedAt"]);
+      return !hasTimezoneAny ||
+        (keys.hasAll(["timezoneOffsetMinutes", "timezoneUpdatedAt"]) &&
+          isValidTimezoneOffset(request.resource.data.timezoneOffsetMinutes) &&
+          request.resource.data.timezoneUpdatedAt is timestamp &&
+          request.resource.data.timezoneUpdatedAt == request.time);
+    }
+
+    function isValidEmergencyUnlockCreate() {
+      return !request.resource.data.keys().hasAny(["lastEmergencyUnlockAt"]) ||
+        (request.resource.data.lastEmergencyUnlockAt is timestamp &&
+          request.resource.data.lastEmergencyUnlockAt == request.time);
+    }
+
+    function isValidUserCreate() {
+      let keys = request.resource.data.keys();
+      return keys.hasOnly([
+          "onboardingComplete",
+          "onboardedAt",
+          "cookieValues",
+          "timezoneOffsetMinutes",
+          "timezoneUpdatedAt",
+          "lastEmergencyUnlockAt"
+        ]) &&
+        isValidOnboardingCreate() &&
+        isValidCookieValuesCreate() &&
+        isValidTimezoneCreate() &&
+        isValidEmergencyUnlockCreate();
+    }
+
+    function isValidCookieAssignment(userId, cookieId) {
+      let registryPath = /databases/$(database)/documents/cookieRegistry/$(cookieId);
+      let packPath = /databases/$(database)/documents/packs/$(request.resource.data.packId);
+      let registry = get(registryPath);
+      let pack = get(packPath);
+      return exists(registryPath) &&
+        exists(packPath) &&
+        request.resource.data.keys().hasOnly(["type", "packId", "assignedAt"]) &&
+        request.resource.data.type == registry.data.type &&
+        request.resource.data.packId == registry.data.packId &&
+        request.resource.data.assignedAt is timestamp &&
+        request.resource.data.assignedAt == request.time &&
+        pack.data.status == "claimed" &&
+        pack.data.claimedBy == userId;
+    }
+
+    function isValidPackClaim(packId) {
+      let registryPath = /databases/$(database)/documents/cookieRegistry/$(request.resource.data.claimCookieId);
+      let registry = get(registryPath);
+      return resource.data.status == "available" &&
+        request.resource.data.status == "claimed" &&
+        request.resource.data.claimedBy == request.auth.uid &&
+        request.resource.data.claimedAt is timestamp &&
+        request.resource.data.claimedAt == request.time &&
+        request.resource.data.claimCookieId is string &&
+        exists(registryPath) &&
+        registry.data.packId == packId &&
+        registry.data.type == resource.data.type &&
+        request.resource.data.cookies == resource.data.cookies &&
+        request.resource.data.type == resource.data.type &&
+        request.resource.data.createdAt == resource.data.createdAt;
+    }
+
+    function isValidLead() {
+      return request.resource.data.keys().hasOnly([
+          "email",
+          "address",
+          "createdAt",
+          "source"
+        ]) &&
+        request.resource.data.email is string &&
+        request.resource.data.email.size() <= 320 &&
+        request.resource.data.address is string &&
+        request.resource.data.address.size() <= 1000 &&
+        request.resource.data.source == "web_request_cookies" &&
+        request.resource.data.createdAt is timestamp &&
+        request.resource.data.createdAt == request.time;
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) && isValidUserCreate();
+      allow update: if isOwner(userId) && isAllowedUserUpdate();
+      allow delete: if isOwner(userId);
+
+      match /cookies/{cookieId} {
+        allow read, delete: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidCookieAssignment(userId, cookieId);
+        allow update: if isOwner(userId) &&
+          isCookieRedemptionUpdate(userId);
+      }
+
+      match /redemptions/{redemptionId} {
+        allow read, create, delete: if isOwner(userId);
+      }
+
+      match /sessions/{sessionId} {
+        allow read, create, delete: if isOwner(userId);
+      }
+    }
+
+    match /packs/{packId} {
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
+      allow create, delete: if isAdmin();
+      allow update: if isSignedIn() && isValidPackClaim(packId);
+    }
+
+    match /cookieRegistry/{cookieId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if isAdmin();
+    }
+
+    match /auditLogs/{logId} {
+      allow read, write: if isAdmin();
+    }
+
+    // --- Website Rules ---
+    match /leads/{leadId} {
+      allow read, write: if isAdmin();
+    }
+    // ---------------------
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
