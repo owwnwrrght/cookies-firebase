@@ -254,7 +254,8 @@ service cloud.firestore {
     }
 
     match /cookieRegistry/{cookieId} {
-      allow get, list: if isAdmin();
+      allow get: if isSignedIn();
+      allow list: if isAdmin();
       allow create, update, delete: if isAdmin();
     }
 
